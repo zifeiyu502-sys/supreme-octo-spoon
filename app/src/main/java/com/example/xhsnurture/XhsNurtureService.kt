@@ -498,8 +498,7 @@ class XhsNurtureService : AccessibilityService() {
         }
 
         val keywordsRaw = prefs.getString("keywords", "") ?: ""
-        val keywords = keywordsRaw.split(",", "，", " ", "
-")
+        val keywords = keywordsRaw.split(",", "，", " ", "\n")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
 
