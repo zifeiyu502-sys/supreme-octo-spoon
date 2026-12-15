@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="xhs_red">#FF2442</color>
+    <color name="xhs_red_glow">#FF526B</color>
+    <color name="cyber_cyan">#38BDF8</color>
+    <color name="cyber_green">#10B981</color>
+    <color name="cyber_amber">#F59E0B</color>
+
+    <color name="bg_obsidian">#0B0E14</color>
+    <color name="card_surface">#121723</color>
+    <color name="card_elevated">#1A2133</color>
+    <color name="border_subtle">#232D42</color>
+
+    <color name="text_primary">#F1F5F9</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="text_muted">#64748B</color>
+</resources>
