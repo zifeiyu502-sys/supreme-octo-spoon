@@ -12,6 +12,9 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.*
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.min
@@ -25,24 +28,48 @@ class XhsNurtureService : AccessibilityService() {
 
         @Volatile
         var sessionStartTimeMs = 0L
+
+        @Volatile
+        var skipCurrentRequested = false
+
+        private val logLines = ArrayDeque<String>()
+        private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+
+        @Synchronized
+        fun appendLog(msg: String) {
+            val line = "[${timeFmt.format(Date())}] $msg"
+            logLines.addLast(line)
+            while (logLines.size > 30) {
+                logLines.removeFirst()
+            }
+        }
+
+        @Synchronized
+        fun getLogsText(): String {
+            return if (logLines.isEmpty()) {
+                "[系统就绪] 等待开启无障碍服务并启动养号引擎..."
+            } else {
+                logLines.joinToString("\n")
+            }
+        }
+
+        @Synchronized
+        fun clearLogs() {
+            logLines.clear()
+        }
     }
 
     private enum class ScreenState {
         DISCOVER_FEED,      // 首页 -> 发现页
         OTHER_HOME_TAB,     // 首页 -> 关注/同城/购物/消息/我
-        USER_PROFILE,       // 个人主页（必须立即返回发现页）
-        NOTE_DETAIL,        // 图文或标准视频笔记详情页
-        FULLSCREEN_VIDEO,   // 全屏视频流详情页（严禁左滑，否则会滑进个人主页！）
+        USER_PROFILE,       // 个人主页（必须立即返回发现页并下划刷新，防循环）
+        NOTE_DETAIL,        // 图文笔记详情页
+        FULLSCREEN_VIDEO,   // 视频笔记播放页（严禁左滑或误触头像）
         LIVE_STREAM,        // 直播间
         POPUP_DIALOG,       // 弹窗/广告遮罩
         OTHER_PAGE          // 搜索/商品/H5等其他子页
     }
 
-    /**
-     * Error-diffusion quota sampler:
-     * Combines organic jitter with cumulative probability tracking so actual action rates
-     * closely match the user's configured percentages even in short 10-20 note sessions.
-     */
     private class PrecisionProbabilitySampler {
         private var credit = 0.0
         private var lastConfiguredProb = -1
@@ -50,7 +77,6 @@ class XhsNurtureService : AccessibilityService() {
         fun shouldTrigger(probPercent: Int): Boolean {
             val clamped = probPercent.coerceIn(0, 100)
             if (clamped != lastConfiguredProb) {
-                // Start with a random initial phase [0.0, 0.75) so first action isn't deterministic
                 credit = Random.nextDouble(0.0, 0.75)
                 lastConfiguredProb = clamped
             }
@@ -59,7 +85,6 @@ class XhsNurtureService : AccessibilityService() {
 
             val p = clamped / 100.0
             credit += p
-            // Jittered threshold around 1.0 keeps timing unpredictable while preserving exact long-run ratio
             val jitterThreshold = 1.0 + Random.nextDouble(-0.28, 0.28)
             return if (credit >= jitterThreshold) {
                 credit -= 1.0
@@ -73,18 +98,20 @@ class XhsNurtureService : AccessibilityService() {
     private data class WaterfallCard(
         val rect: Rect,
         val node: AccessibilityNodeInfo,
-        val titleText: String
+        val titleText: String,
+        val isVideoCard: Boolean
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var workerJob: Job? = null
-    private var floatingManager: FloatingStatusManager? = null
 
     private val likeSampler = PrecisionProbabilitySampler()
     private val favSampler = PrecisionProbabilitySampler()
     private val followSampler = PrecisionProbabilitySampler()
     private val commentSampler = PrecisionProbabilitySampler()
 
+    private val recentCardSignatures = ArrayDeque<String>()
+    private var forceScrollNextFeed = false
     private var dailyCommentCount = 0
     private var dailyFollowCount = 0
     private var cycleBrowseCount = 0
@@ -95,7 +122,8 @@ class XhsNurtureService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        floatingManager = FloatingStatusManager(this)
+        appendLog("无障碍服务已连接")
+        FloatingStatusManager.show(this)
         startLoopIfNeeded()
     }
 
@@ -107,13 +135,13 @@ class XhsNurtureService : AccessibilityService() {
 
     override fun onInterrupt() {
         workerJob?.cancel()
-        floatingManager?.hide()
+        FloatingStatusManager.hide(this)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         serviceScope.cancel()
-        floatingManager?.hide()
+        FloatingStatusManager.hide(this)
     }
 
     private fun startLoopIfNeeded() {
@@ -137,8 +165,34 @@ class XhsNurtureService : AccessibilityService() {
         }
     }
 
+    /**
+     * Retrieves Xiaohongshu root window reliably even when floating overlay or video surface
+     * causes rootInActiveWindow to transiently return null on HyperOS/MIUI/OriginOS.
+     */
+    private fun getXhsRootWindow(): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        if (active?.packageName?.toString() == "com.xingin.xhs") {
+            return active
+        }
+        try {
+            for (win in windows) {
+                val r = win.root
+                if (r != null && r.packageName?.toString() == "com.xingin.xhs") {
+                    return r
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return active
+    }
+
     private suspend fun runSingleCycle() {
         val prefs = getSharedPreferences("nurture_cfg", MODE_PRIVATE)
+
+        // Ensure floating window stays visible when enabled
+        if (!FloatingStatusManager.isShowing()) {
+            FloatingStatusManager.show(this)
+        }
 
         // Auto-stop timer check
         val timerMinutes = prefs.getInt("timer_min", 45).coerceIn(10, 120)
@@ -146,25 +200,31 @@ class XhsNurtureService : AccessibilityService() {
             val elapsedMin = (System.currentTimeMillis() - sessionStartTimeMs) / 60_000L
             if (elapsedMin >= timerMinutes) {
                 isRunning = false
+                appendLog("达到定时 ${timerMinutes} 分钟，自动停机")
                 updateFloat("已达定时 ${timerMinutes} 分钟，自动停机")
                 return
             }
         }
 
-        val root = rootInActiveWindow
+        val root = getXhsRootWindow()
         val pkg = root?.packageName?.toString() ?: ""
 
         if (pkg != "com.xingin.xhs") {
-            if (pkg == packageName) {
-                floatingManager?.hide()
-            } else {
-                updateFloat("等待切入小红书...")
-            }
+            updateFloat("等待切入小红书...")
             delay(1100)
             return
         }
 
-        // Watchdog for frozen UI / loading spinner
+        // Handle manual skip request from floating pill
+        if (skipCurrentRequested) {
+            skipCurrentRequested = false
+            appendLog("手动触发跳过当前页面")
+            forceScrollNextFeed = true
+            exitNoteDetailToDiscover()
+            return
+        }
+
+        // Watchdog for frozen UI
         val fingerprint = computeTreeFingerprint(root)
         if (fingerprint == lastTreeFingerprint && fingerprint.isNotEmpty()) {
             sameTreeRepeatCount++
@@ -173,8 +233,9 @@ class XhsNurtureService : AccessibilityService() {
             sameTreeRepeatCount = 0
         }
 
-        if (sameTreeRepeatCount >= 4) {
-            updateFloat("检测到界面停滞，重置导航...")
+        if (sameTreeRepeatCount >= 5) {
+            appendLog("界面停滞，重置导航回发现页")
+            updateFloat("界面停滞，重置导航...")
             sameTreeRepeatCount = 0
             recoverFromStuck()
             return
@@ -190,13 +251,17 @@ class XhsNurtureService : AccessibilityService() {
 
             ScreenState.USER_PROFILE -> {
                 stuckCount++
-                updateFloat("个人主页 → 自动返回发现页")
+                appendLog("拦截个人主页 → 返回发现页并下划刷新")
+                updateFloat("个人主页 → 自动返回并刷新")
+                forceScrollNextFeed = true
                 navigateBackToDiscover()
             }
 
             ScreenState.LIVE_STREAM -> {
                 stuckCount++
+                appendLog("拦截直播间 → 退出返回")
                 updateFloat("直播间 → 自动退出返回")
+                forceScrollNextFeed = true
                 navigateBackToDiscover()
             }
 
@@ -226,8 +291,10 @@ class XhsNurtureService : AccessibilityService() {
         }
 
         if (stuckCount >= 6) {
+            appendLog("防卡死归位触发")
             updateFloat("执行防卡死归位...")
             stuckCount = 0
+            forceScrollNextFeed = true
             recoverFromStuck()
         }
     }
@@ -239,6 +306,8 @@ class XhsNurtureService : AccessibilityService() {
 
         var hasPopupBtn = false
         var hasProfileMarker = false
+        var hasFansWord = false
+        var hasLikesWord = false
         var hasLiveMarker = false
         var hasCommentInputBar = false
         var hasBottomHomeTab = false
@@ -265,7 +334,7 @@ class XhsNurtureService : AccessibilityService() {
                 }
             }
 
-            // 2. Personal Profile markers
+            // 2. Personal Profile markers (cover both combined and split TextViews)
             if (text.isNotEmpty() || desc.isNotEmpty()) {
                 val combined = "$text $desc"
                 if (combined.contains("小红书号") ||
@@ -274,9 +343,15 @@ class XhsNurtureService : AccessibilityService() {
                     combined.contains("发私信") ||
                     combined.contains("他的笔记") ||
                     combined.contains("她的笔记") ||
-                    combined.contains("TA的笔记")
+                    combined.contains("TA的笔记") ||
+                    text == "瞬间" ||
+                    text == "赞过"
                 ) {
                     hasProfileMarker = true
+                }
+                if (rect.top < screenH * 0.55f) {
+                    if (text == "粉丝") hasFansWord = true
+                    if (text == "获赞" || text == "获赞与收藏") hasLikesWord = true
                 }
             }
 
@@ -326,6 +401,10 @@ class XhsNurtureService : AccessibilityService() {
 
         inspect(root)
 
+        if (hasFansWord && hasLikesWord) {
+            hasProfileMarker = true
+        }
+
         if (hasPopupBtn) return ScreenState.POPUP_DIALOG
         if (hasProfileMarker && !hasCommentInputBar) return ScreenState.USER_PROFILE
         if (hasLiveMarker && !hasBottomMsgOrMeTab) return ScreenState.LIVE_STREAM
@@ -347,10 +426,10 @@ class XhsNurtureService : AccessibilityService() {
             return ScreenState.OTHER_HOME_TAB
         }
 
-        if (hasLargeVideoSurface && !hasCommentInputBar) {
+        if (hasLargeVideoSurface) {
             return ScreenState.FULLSCREEN_VIDEO
         }
-        if (hasCommentInputBar || hasLargeVideoSurface) {
+        if (hasCommentInputBar) {
             return ScreenState.NOTE_DETAIL
         }
 
@@ -397,7 +476,7 @@ class XhsNurtureService : AccessibilityService() {
     }
 
     private suspend fun navigateBackToDiscover() {
-        val root = rootInActiveWindow
+        val root = getXhsRootWindow()
         if (root != null) {
             val state = detectScreenState(root)
             if (state == ScreenState.DISCOVER_FEED) return
@@ -418,7 +497,7 @@ class XhsNurtureService : AccessibilityService() {
         performGlobalAction(GLOBAL_ACTION_BACK)
         delay(Random.nextLong(1200, 1800))
 
-        val afterRoot = rootInActiveWindow ?: return
+        val afterRoot = getXhsRootWindow() ?: return
         val afterState = detectScreenState(afterRoot)
         if (afterState == ScreenState.USER_PROFILE || afterState == ScreenState.OTHER_PAGE) {
             val backBtn = findNodeRecursive(afterRoot) { node ->
@@ -438,12 +517,12 @@ class XhsNurtureService : AccessibilityService() {
 
     private suspend fun recoverFromStuck() {
         repeat(2) {
-            val r = rootInActiveWindow
+            val r = getXhsRootWindow()
             if (r != null && detectScreenState(r) == ScreenState.DISCOVER_FEED) return
             performGlobalAction(GLOBAL_ACTION_BACK)
             delay(800)
         }
-        val root = rootInActiveWindow
+        val root = getXhsRootWindow()
         if (root != null) {
             val state = detectScreenState(root)
             if (state == ScreenState.OTHER_HOME_TAB) {
@@ -480,37 +559,49 @@ class XhsNurtureService : AccessibilityService() {
     }
 
     /**
-     * Discover Feed browsing & reliable note entry:
-     * 1. Waits for scroll inertia to settle before tapping so the tap isn't swallowed by deceleration.
-     * 2. Uses awaiting gesture completion + fallback ACTION_CLICK + immediate retry on another card
-     *    before ever scrolling away, eliminating "didn't click / skipped without opening" issues.
+     * Discover Feed browsing & anti-loop card selection:
+     * - Forces scroll when returning from an accidental User Profile or repeated tap failure.
+     * - Filters out video cards if user enabled "Only Image/Text Notes".
+     * - Filters out blacklist keywords and prefers vertical keywords.
+     * - Tracks recentCardSignatures so the exact same card is NEVER clicked twice in a row.
+     * - Taps upper cover center (18%..38% of card height), far away from bottom author avatar!
      */
     private suspend fun browseAndEnterFromDiscoverFeed(prefs: android.content.SharedPreferences) {
-        updateFloat("发现页：拟人浏览推荐流...")
-        delay(Random.nextLong(1300, 2400))
+        updateFloat("发现页：扫描推荐流...")
+        delay(Random.nextLong(1200, 2100))
 
-        // Scroll feed ~45% of the time (or if previous tap failed twice)
-        if (consecutiveTapFailures >= 2 || Random.nextInt(100) < 45) {
+        val mustScroll = forceScrollNextFeed || consecutiveTapFailures >= 2 || Random.nextInt(100) < 48
+        if (mustScroll) {
+            forceScrollNextFeed = false
             consecutiveTapFailures = 0
             swipeVertical(up = true)
-            // Wait long enough for RecyclerView scroll inertia to completely stop!
-            delay(Random.nextLong(1600, 2500))
+            delay(Random.nextLong(1700, 2500))
         }
 
-        val keywordsRaw = prefs.getString("keywords", "") ?: ""
-        val keywords = keywordsRaw.split(",", "，", " ", "\n")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+        val skipVideo = prefs.getBoolean("skip_video", false)
+        val keywords = parseKeywordList(prefs.getString("keywords", "") ?: "")
+        val blacklist = parseKeywordList(prefs.getString("blacklist", "") ?: "")
 
-        val cards = findDistinctWaterfallCards()
+        var cards = findDistinctWaterfallCards()
+            .filterNot { card -> blacklist.any { bad -> card.titleText.contains(bad, ignoreCase = true) } }
+            .filterNot { card -> skipVideo && card.isVideoCard }
+
         if (cards.isEmpty()) {
-            updateFloat("未检测到笔记卡片，向下滑动...")
+            updateFloat("无匹配卡片，向下滑动刷新...")
             swipeVertical(up = true)
-            delay(1500)
+            delay(1600)
             return
         }
 
-        // Prefer keyword-matched cards if user configured vertical tags
+        // Exclude recently clicked cards to prevent re-entering the same note in a loop
+        val freshCards = cards.filterNot { card ->
+            val sig = buildCardSignature(card)
+            recentCardSignatures.contains(sig)
+        }
+        if (freshCards.isNotEmpty()) {
+            cards = freshCards
+        }
+
         val matchedCards = if (keywords.isNotEmpty()) {
             cards.filter { card -> keywords.any { kw -> card.titleText.contains(kw, ignoreCase = true) } }
         } else {
@@ -519,38 +610,44 @@ class XhsNurtureService : AccessibilityService() {
 
         val candidatePool = if (matchedCards.isNotEmpty()) matchedCards else cards
         val chosen = candidatePool.random()
+        recordCardSignature(chosen)
 
-        updateFloat("点击进入：${chosen.titleText.take(10).ifEmpty { "推荐笔记" }}...")
+        val typeTag = if (chosen.isVideoCard) "视频" else "图文"
+        val shortTitle = chosen.titleText.take(10).ifEmpty { "推荐笔记" }
+        appendLog("发现页点击[$typeTag]：$shortTitle")
+        updateFloat("进入[$typeTag]：$shortTitle...")
+
         val entered = attemptEnterCard(chosen)
-
         if (!entered && candidatePool.size > 1) {
-            // Immediately try a second distinct card on screen without scrolling away!
             val backup = candidatePool.firstOrNull { it.rect != chosen.rect }
             if (backup != null) {
+                recordCardSignature(backup)
                 updateFloat("重试点击另一篇笔记...")
                 attemptEnterCard(backup)
             }
         }
 
-        // Check resulting screen state
-        val afterRoot = rootInActiveWindow ?: return
+        val afterRoot = getXhsRootWindow() ?: return
         when (detectScreenState(afterRoot)) {
             ScreenState.NOTE_DETAIL, ScreenState.FULLSCREEN_VIDEO -> {
                 consecutiveTapFailures = 0
             }
             ScreenState.USER_PROFILE -> {
                 consecutiveTapFailures++
+                forceScrollNextFeed = true
+                appendLog("误入个人主页 → 秒退并下划")
                 updateFloat("误入个人主页 → 立即返回")
                 navigateBackToDiscover()
             }
             ScreenState.LIVE_STREAM -> {
                 consecutiveTapFailures++
+                forceScrollNextFeed = true
                 updateFloat("误入直播间 → 立即退出")
                 navigateBackToDiscover()
             }
             ScreenState.DISCOVER_FEED -> {
                 consecutiveTapFailures++
-                updateFloat("未打开详情，滑动刷新列表...")
+                updateFloat("未打开详情，滑动刷新...")
                 swipeVertical(up = true)
                 delay(1500)
             }
@@ -561,42 +658,56 @@ class XhsNurtureService : AccessibilityService() {
         }
     }
 
+    private fun parseKeywordList(raw: String): List<String> {
+        return raw.split(",", "，", " ", "\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    }
+
+    private fun buildCardSignature(card: WaterfallCard): String {
+        val textKey = card.titleText.take(24)
+        return if (textKey.length >= 4) textKey else "${card.rect.left}_${card.rect.top}"
+    }
+
+    private fun recordCardSignature(card: WaterfallCard) {
+        val sig = buildCardSignature(card)
+        recentCardSignatures.addLast(sig)
+        while (recentCardSignatures.size > 12) {
+            recentCardSignatures.removeFirst()
+        }
+    }
+
     /**
-     * Tries gesture tap on the card's upper cover center (awaiting onCompleted),
-     * and if the screen hasn't transitioned after 1.6s, falls back to node ACTION_CLICK.
+     * Taps strictly on the upper cover image zone (18%..38% of card height)
+     * so we NEVER accidentally hit the bottom-left author avatar or nickname.
      */
     private suspend fun attemptEnterCard(card: WaterfallCard): Boolean {
-        val tapX = card.rect.left + card.rect.width() * (0.34f + Random.nextFloat() * 0.32f)
-        val tapY = card.rect.top + card.rect.height() * (0.24f + Random.nextFloat() * 0.26f)
+        val tapX = card.rect.left + card.rect.width() * (0.35f + Random.nextFloat() * 0.30f)
+        val tapY = card.rect.top + card.rect.height() * (0.18f + Random.nextFloat() * 0.20f)
         dispatchTapAwait(tapX, tapY)
 
-        delay(Random.nextLong(1700, 2400))
-        val r1 = rootInActiveWindow ?: return false
+        delay(Random.nextLong(1700, 2300))
+        val r1 = getXhsRootWindow() ?: return false
         if (detectScreenState(r1) != ScreenState.DISCOVER_FEED) {
             return true
         }
 
-        // Fallback: try accessibility ACTION_CLICK on the card node or its clickable ancestor
+        // Fallback: try accessibility ACTION_CLICK on the outer card container
         var clickableNode: AccessibilityNodeInfo? = card.node
         while (clickableNode != null && !clickableNode.isClickable) {
             clickableNode = clickableNode.parent
         }
         if (clickableNode != null && clickableNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            delay(Random.nextLong(1600, 2200))
-            val r2 = rootInActiveWindow ?: return false
+            delay(Random.nextLong(1600, 2100))
+            val r2 = getXhsRootWindow() ?: return false
             return detectScreenState(r2) != ScreenState.DISCOVER_FEED
         }
 
         return false
     }
 
-    /**
-     * Inside Note Detail (Image/Text or Video):
-     * - Strictly detects Video notes so we NEVER swipe horizontally on videos (which triggers User Profile!).
-     * - On Image notes, checks slide indicator (e.g., 1/4) and verifies screen state after swiping.
-     * - Uses PrecisionProbabilitySampler for accurate Like / Collect / Follow / AI Comment rates.
-     */
     private suspend fun processCurrentNoteDetail(prefs: android.content.SharedPreferences) {
+        val skipVideo = prefs.getBoolean("skip_video", false)
         val likeProb = prefs.getInt("like_prob", 40)
         val favProb = prefs.getInt("fav_prob", 20)
         val followProb = prefs.getInt("follow_prob", 10)
@@ -609,24 +720,30 @@ class XhsNurtureService : AccessibilityService() {
         val apiKey = prefs.getString("api_key", "") ?: ""
         val persona = prefs.getString("persona", "你是一个热爱生活的普通小红书用户，语气轻松真诚。") ?: ""
 
-        incrementStat("stat_browse")
-        cycleBrowseCount++
-
-        val root = rootInActiveWindow ?: return
+        val root = getXhsRootWindow() ?: return
         val screenState = detectScreenState(root)
         val isVideo = (screenState == ScreenState.FULLSCREEN_VIDEO) || detectVideoContent(root)
 
+        if (isVideo && skipVideo) {
+            appendLog("检测到视频笔记（已开仅刷图文）→ 秒退")
+            updateFloat("跳过视频 → 返回发现页...")
+            forceScrollNextFeed = true
+            exitNoteDetailToDiscover()
+            return
+        }
+
+        incrementStat("stat_browse")
+        cycleBrowseCount++
+
         if (isVideo) {
-            // VIDEO MODE: NEVER swipe horizontally (swiping left on XHS video opens Author Profile!)
-            val watchSec = ((dwellSeconds * (0.80f + Random.nextFloat() * 0.50f)).toInt()).coerceIn(5, 32)
-            updateFloat("观看视频笔记 (${watchSec}s · 防误划保护)...")
+            val watchSec = ((dwellSeconds * (0.80f + Random.nextFloat() * 0.45f)).toInt()).coerceIn(5, 30)
+            updateFloat("观看视频 (${watchSec}s · 锁定防误划)...")
             val chunks = (watchSec / 2).coerceAtLeast(2)
             repeat(chunks) {
-                if (!isRunning) return
+                if (!isRunning || skipCurrentRequested) return
                 delay(2000L)
             }
         } else {
-            // IMAGE / TEXT MODE: Detect image count (e.g. "1/5") to avoid overshooting last slide
             val totalSlides = detectImageCarouselCount(root)
             val maxSwipes = if (totalSlides > 1) (totalSlides - 1).coerceAtMost(4) else 2
             val swipeTimes = if (maxSwipes >= 1) Random.nextInt(1, maxSwipes + 1) else 0
@@ -638,15 +755,16 @@ class XhsNurtureService : AccessibilityService() {
 
             if (swipeTimes > 0) {
                 for (idx in 1..swipeTimes) {
-                    if (!isRunning) return
+                    if (!isRunning || skipCurrentRequested) return
                     updateFloat("浏览图文 (${idx}/$swipeTimes)...")
                     swipeHorizontal(left = true)
                     delay(perSlideMs)
 
-                    // Safety check: if a horizontal swipe accidentally entered User Profile, abort & go back!
-                    val checkRoot = rootInActiveWindow
+                    val checkRoot = getXhsRootWindow()
                     if (checkRoot != null && detectScreenState(checkRoot) == ScreenState.USER_PROFILE) {
-                        updateFloat("检测到划入主页 → 立即返回发现页")
+                        appendLog("左滑触发个人主页 → 立即退出并刷新")
+                        updateFloat("误入主页 → 立即返回发现页")
+                        forceScrollNextFeed = true
                         navigateBackToDiscover()
                         return
                     }
@@ -656,16 +774,18 @@ class XhsNurtureService : AccessibilityService() {
                 delay(perSlideMs)
             }
 
-            // Scroll down slightly inside note detail to read body text & comments
             updateFloat("阅读正文与评论区...")
             swipeVertical(up = true, shortDistance = true)
-            delay(Random.nextLong(1200, 2200))
+            delay(Random.nextLong(1200, 2100))
         }
 
-        // Re-verify we are still inside a Note Detail before interacting
-        val currentRoot = rootInActiveWindow ?: return
+        if (skipCurrentRequested) return
+
+        // Re-verify screen state before interacting
+        val currentRoot = getXhsRootWindow() ?: return
         val currentState = detectScreenState(currentRoot)
         if (currentState != ScreenState.NOTE_DETAIL && currentState != ScreenState.FULLSCREEN_VIDEO) {
+            forceScrollNextFeed = true
             navigateBackToDiscover()
             return
         }
@@ -677,8 +797,9 @@ class XhsNurtureService : AccessibilityService() {
         if (likeSampler.shouldTrigger(likeProb)) {
             if (performLikeAction(isFullScreenVideo)) {
                 incrementStat("stat_like")
+                appendLog("执行精准点赞 ❤️")
                 updateFloat("已精准点赞 ❤️")
-                delay(Random.nextLong(650, 1250))
+                delay(Random.nextLong(650, 1200))
             }
         }
 
@@ -686,18 +807,20 @@ class XhsNurtureService : AccessibilityService() {
         if (favSampler.shouldTrigger(favProb)) {
             if (performCollectAction(isFullScreenVideo)) {
                 incrementStat("stat_fav")
+                appendLog("执行精准收藏 ⭐")
                 updateFloat("已精准收藏 ⭐")
-                delay(Random.nextLong(650, 1250))
+                delay(Random.nextLong(650, 1200))
             }
         }
 
-        // 3. Precision Follow
+        // 3. Precision Follow (Strictly guarded against tapping avatar!)
         if (dailyFollowCount < 12 && followSampler.shouldTrigger(followProb)) {
             if (performFollowAction(isFullScreenVideo)) {
                 dailyFollowCount++
                 incrementStat("stat_follow")
+                appendLog("执行关注作者 ➕")
                 updateFloat("已关注作者 ➕")
-                delay(Random.nextLong(750, 1400))
+                delay(Random.nextLong(750, 1300))
             }
         }
 
@@ -721,9 +844,10 @@ class XhsNurtureService : AccessibilityService() {
                 if (sent) {
                     dailyCommentCount++
                     incrementStat("stat_comment")
+                    appendLog("AI 评论已发送：$aiReply")
                     updateFloat("AI 评论已发送 💬")
                 }
-                delay(Random.nextLong(1300, 2200))
+                delay(Random.nextLong(1200, 2000))
             }
         }
 
@@ -731,18 +855,14 @@ class XhsNurtureService : AccessibilityService() {
         updateFloat("返回发现页继续浏览...")
         exitNoteDetailToDiscover()
 
-        // Anti-risk rest break every 8 notes
         if (cycleBrowseCount % 8 == 0) {
-            val restSec = Random.nextInt(5, 11)
+            val restSec = Random.nextInt(5, 10)
+            appendLog("拟人小憩 ${restSec} 秒防风控")
             updateFloat("拟人小憩 ${restSec} 秒防风控...")
             delay(restSec * 1000L)
         }
     }
 
-    /**
-     * Multi-signal video detector covering full-screen videos, 16:9 / 4:3 inline videos,
-     * and video player UI controls so we never mistake a video note for an image carousel.
-     */
     private fun detectVideoContent(root: AccessibilityNodeInfo): Boolean {
         val dm = resources.displayMetrics
         val screenW = dm.widthPixels
@@ -775,9 +895,6 @@ class XhsNurtureService : AccessibilityService() {
         } != null
     }
 
-    /**
-     * Parses top-right carousel indicator like "1/5" or "1/9" on image notes.
-     */
     private fun detectImageCarouselCount(root: AccessibilityNodeInfo): Int {
         val screenH = resources.displayMetrics.heightPixels
         val indicatorRegex = Regex("""^1/(\d{1,2})$""")
@@ -799,17 +916,14 @@ class XhsNurtureService : AccessibilityService() {
         return count
     }
 
-    /**
-     * Region-constrained Like button clicker (bottom bar on standard note, right action rail on fullscreen video)
-     */
     private suspend fun performLikeAction(isFullScreenVideo: Boolean): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = getXhsRootWindow() ?: return false
         val dm = resources.displayMetrics
         val target = findNodeRecursive(root) { node ->
             val rect = Rect()
             node.getBoundsInScreen(rect)
             val inRegion = if (isFullScreenVideo) {
-                rect.left > dm.widthPixels * 0.75f && rect.top > dm.heightPixels * 0.35f
+                rect.left > dm.widthPixels * 0.78f && rect.top > dm.heightPixels * 0.45f && rect.bottom < dm.heightPixels * 0.88f
             } else {
                 rect.top > dm.heightPixels * 0.82f
             }
@@ -822,17 +936,14 @@ class XhsNurtureService : AccessibilityService() {
         return clickNodeOrGesture(target)
     }
 
-    /**
-     * Region-constrained Collect button clicker
-     */
     private suspend fun performCollectAction(isFullScreenVideo: Boolean): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = getXhsRootWindow() ?: return false
         val dm = resources.displayMetrics
         val target = findNodeRecursive(root) { node ->
             val rect = Rect()
             node.getBoundsInScreen(rect)
             val inRegion = if (isFullScreenVideo) {
-                rect.left > dm.widthPixels * 0.75f && rect.top > dm.heightPixels * 0.45f
+                rect.left > dm.widthPixels * 0.78f && rect.top > dm.heightPixels * 0.52f && rect.bottom < dm.heightPixels * 0.90f
             } else {
                 rect.top > dm.heightPixels * 0.82f
             }
@@ -844,19 +955,21 @@ class XhsNurtureService : AccessibilityService() {
         return clickNodeOrGesture(target)
     }
 
-    /**
-     * Region-constrained Follow button clicker (top author bar on standard note, or author area on video)
-     */
     private suspend fun performFollowAction(isFullScreenVideo: Boolean): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = getXhsRootWindow() ?: return false
         val dm = resources.displayMetrics
         val target = findNodeRecursive(root) { node ->
             val rect = Rect()
             node.getBoundsInScreen(rect)
+            // Must be a compact button, never a wide row that could hit the author avatar/name
+            if (rect.width() <= 0 || rect.width() > (dm.widthPixels * 0.24f).toInt() || rect.height() > (dm.heightPixels * 0.08f).toInt()) {
+                return@findNodeRecursive false
+            }
             val inRegion = if (isFullScreenVideo) {
-                rect.top > dm.heightPixels * 0.55f || rect.top < dm.heightPixels * 0.16f
+                (rect.top > dm.heightPixels * 0.65f && rect.left < dm.widthPixels * 0.75f) ||
+                    (rect.top < dm.heightPixels * 0.16f && rect.left > dm.widthPixels * 0.55f)
             } else {
-                rect.top < dm.heightPixels * 0.16f
+                rect.top < dm.heightPixels * 0.16f && rect.left > dm.widthPixels * 0.55f
             }
             if (!inRegion) return@findNodeRecursive false
             node.text?.toString()?.trim() == "关注"
@@ -867,7 +980,7 @@ class XhsNurtureService : AccessibilityService() {
 
     private suspend fun exitNoteDetailToDiscover() {
         repeat(3) { attempt ->
-            val root = rootInActiveWindow ?: return
+            val root = getXhsRootWindow() ?: return
             val state = detectScreenState(root)
             if (state == ScreenState.DISCOVER_FEED) {
                 swipeVertical(up = true)
@@ -892,7 +1005,7 @@ class XhsNurtureService : AccessibilityService() {
             delay(Random.nextLong(1200, 1900))
 
             if (attempt >= 1) {
-                val r2 = rootInActiveWindow ?: return
+                val r2 = getXhsRootWindow() ?: return
                 if (detectScreenState(r2) != ScreenState.DISCOVER_FEED) {
                     val topLeftBack = findNodeRecursive(r2) { node ->
                         val rect = Rect()
@@ -911,15 +1024,19 @@ class XhsNurtureService : AccessibilityService() {
         }
     }
 
+    /**
+     * Finds distinct full-height waterfall cards in Discover feed.
+     * Requires minCardH >= 24% screen height so clipped author-only footers are never mistaken for cards!
+     */
     private fun findDistinctWaterfallCards(): List<WaterfallCard> {
-        val root = rootInActiveWindow ?: return emptyList()
+        val root = getXhsRootWindow() ?: return emptyList()
         val dm = resources.displayMetrics
         val screenW = dm.widthPixels
         val screenH = dm.heightPixels
 
         val minCardW = (screenW * 0.36f).toInt()
         val maxCardW = (screenW * 0.56f).toInt()
-        val minCardH = (screenH * 0.16f).toInt()
+        val minCardH = (screenH * 0.24f).toInt()
         val maxCardH = (screenH * 0.65f).toInt()
         val safeTop = (screenH * 0.13f).toInt()
         val safeBottom = (screenH * 0.86f).toInt()
@@ -943,7 +1060,8 @@ class XhsNurtureService : AccessibilityService() {
                     subText.contains("广告") ||
                     subText.contains("赞助")
                 if (!isLiveOrAd && (node.isClickable || node.childCount > 0 || subText.isNotEmpty())) {
-                    rawCards.add(WaterfallCard(Rect(rect), node, subText))
+                    val isVid = detectCardIsVideo(node, subText)
+                    rawCards.add(WaterfallCard(Rect(rect), node, subText, isVid))
                 }
             }
             for (i in 0 until node.childCount) {
@@ -979,6 +1097,37 @@ class XhsNurtureService : AccessibilityService() {
         return distinct
     }
 
+    private fun detectCardIsVideo(cardNode: AccessibilityNodeInfo, subText: String): Boolean {
+        if (subText.contains("视频")) return true
+        val durationRegex = Regex("""\b\d{1,2}:\d{2}\b""")
+        if (durationRegex.containsMatchIn(subText)) return true
+
+        val cardRect = Rect()
+        cardNode.getBoundsInScreen(cardRect)
+        var foundPlayBadge = false
+        fun scan(n: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 4 || foundPlayBadge) return
+            val desc = n.contentDescription?.toString() ?: ""
+            if (desc.contains("视频") || desc.contains("播放")) {
+                foundPlayBadge = true
+                return
+            }
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (r.width() in 24..95 && r.height() in 24..95 &&
+                r.right > cardRect.right - 90 && r.top < cardRect.top + 90
+            ) {
+                foundPlayBadge = true
+                return
+            }
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { scan(it, depth + 1) }
+            }
+        }
+        scan(cardNode, 0)
+        return foundPlayBadge
+    }
+
     private fun collectSubtreeText(node: AccessibilityNodeInfo, depth: Int = 0): String {
         if (depth > 4) return ""
         val sb = StringBuilder()
@@ -1010,7 +1159,7 @@ class XhsNurtureService : AccessibilityService() {
     }
 
     private suspend fun postCommentSafely(commentText: String): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = getXhsRootWindow() ?: return false
         val trigger = findNodeRecursive(root) { node ->
             val combined = "${node.text ?: ""} ${node.contentDescription ?: ""}"
             combined.contains("说点什么") || combined.contains("写评论") ||
@@ -1021,7 +1170,7 @@ class XhsNurtureService : AccessibilityService() {
         if (!clickNodeOrGesture(trigger)) return false
         delay(Random.nextLong(1100, 1700))
 
-        val editRoot = rootInActiveWindow ?: return false
+        val editRoot = getXhsRootWindow() ?: return false
         val editText = findNodeRecursive(editRoot) {
             it.className?.toString() == "android.widget.EditText" && it.isEditable
         } ?: run {
@@ -1041,12 +1190,12 @@ class XhsNurtureService : AccessibilityService() {
         }
         delay(Random.nextLong(750, 1300))
 
-        val sendRoot = rootInActiveWindow ?: return false
+        val sendRoot = getXhsRootWindow() ?: return false
         val sendBtn = findNodeRecursive(sendRoot) { it.text?.toString()?.trim() == "发送" }
         val sent = if (sendBtn != null) clickNodeOrGesture(sendBtn) else false
         delay(Random.nextLong(650, 1100))
 
-        val afterRoot = rootInActiveWindow
+        val afterRoot = getXhsRootWindow()
         if (afterRoot != null) {
             val lingeringEdit = findNodeRecursive(afterRoot) {
                 it.className?.toString() == "android.widget.EditText" && it.isFocused
@@ -1070,8 +1219,8 @@ class XhsNurtureService : AccessibilityService() {
         val rect = Rect()
         node.getBoundsInScreen(rect)
         if (rect.isEmpty) return false
-        val x = rect.centerX() + Random.nextInt(-8, 9).toFloat()
-        val y = rect.centerY() + Random.nextInt(-8, 9).toFloat()
+        val x = rect.centerX() + Random.nextInt(-6, 7).toFloat()
+        val y = rect.centerY() + Random.nextInt(-6, 7).toFloat()
         return dispatchTapAwait(x, y)
     }
 
@@ -1183,7 +1332,8 @@ class XhsNurtureService : AccessibilityService() {
     }
 
     private fun updateFloat(status: String) {
-        floatingManager?.updateStatus(status)
+        val prefix = if (cycleBrowseCount > 0) "已阅${cycleBrowseCount} · " else ""
+        FloatingStatusManager.updateStatus(this, "$prefix$status")
     }
 
     private fun incrementStat(key: String) {

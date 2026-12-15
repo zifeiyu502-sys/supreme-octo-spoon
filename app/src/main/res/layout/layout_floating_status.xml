@@ -5,15 +5,15 @@
     android:background="@drawable/bg_floating_pill"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="12dp"
+    android:paddingStart="11dp"
     android:paddingTop="7dp"
-    android:paddingEnd="10dp"
+    android:paddingEnd="9dp"
     android:paddingBottom="7dp">
 
     <View
         android:id="@+id/viewDot"
-        android:layout_width="8dp"
-        android:layout_height="8dp"
+        android:layout_width="9dp"
+        android:layout_height="9dp"
         android:background="@drawable/bg_cyan_chip"
         android:backgroundTint="#10B981" />
 
@@ -23,18 +23,33 @@
         android:layout_height="wrap_content"
         android:layout_marginStart="7dp"
         android:ellipsize="end"
-        android:maxWidth="205dp"
+        android:maxWidth="185dp"
         android:singleLine="true"
-        android:text="AI 引擎待命中..."
+        android:text="智控悬浮窗已就绪"
         android:textColor="#F1F5F9"
         android:textSize="12sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/tvFloatSkip"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="7dp"
+        android:background="@drawable/bg_cyan_chip"
+        android:paddingStart="7dp"
+        android:paddingTop="3dp"
+        android:paddingEnd="7dp"
+        android:paddingBottom="3dp"
+        android:text="跳过"
+        android:textColor="#38BDF8"
+        android:textSize="11sp"
         android:textStyle="bold" />
 
     <TextView
         android:id="@+id/tvFloatToggle"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginStart="8dp"
+        android:layout_marginStart="5dp"
         android:background="@drawable/bg_cyber_badge"
         android:paddingStart="8dp"
         android:paddingTop="3dp"
@@ -42,6 +57,20 @@
         android:paddingBottom="3dp"
         android:text="暂停"
         android:textColor="#FF526B"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/tvFloatFold"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="5dp"
+        android:paddingStart="4dp"
+        android:paddingTop="2dp"
+        android:paddingEnd="4dp"
+        android:paddingBottom="2dp"
+        android:text="◀"
+        android:textColor="#94A3B8"
         android:textSize="11sp"
         android:textStyle="bold" />
 

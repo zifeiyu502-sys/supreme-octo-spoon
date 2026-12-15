@@ -6,7 +6,6 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- AI Vision Viewfinder Corner Brackets (Safe Zone 28..80) -->
     <path
         android:fillColor="#00000000"
         android:strokeColor="#38BDF8"
@@ -32,7 +31,6 @@
         android:strokeLineCap="round"
         android:pathData="M78,70V76C78,77.1 77.1,78 76,78H70" />
 
-    <!-- Central Smart Note Glass Card -->
     <path android:pathData="M36,34h30c2.8,0 5,2.2 5,5v30c0,2.8 -2.2,5 -5,5H36c-2.8,0 -5,-2.2 -5,-5V39C31,36.2 33.2,34 36,34z">
         <aapt:attr name="android:fillColor">
             <gradient
@@ -52,7 +50,6 @@
         android:strokeWidth="1"
         android:pathData="M36,34h30c2.8,0 5,2.2 5,5v30c0,2.8 -2.2,5 -5,5H36c-2.8,0 -5,-2.2 -5,-5V39C31,36.2 33.2,34 36,34z" />
 
-    <!-- Vibrant XHS Neon Coral Heart Core -->
     <path android:pathData="M51,60.5l-1.2,-1.1C45.4,55.4 42.5,52.8 42.5,49.6c0,-2.6 2.1,-4.7 4.7,-4.7c1.5,0 2.9,0.7 3.8,1.8c0.9,-1.1 2.3,-1.8 3.8,-1.8c2.6,0 4.7,2.1 4.7,4.7c0,3.2 -2.9,5.8 -7.3,9.8L51,60.5z">
         <aapt:attr name="android:fillColor">
             <gradient
@@ -67,7 +64,6 @@
         </aapt:attr>
     </path>
 
-    <!-- Cyber Data Bars -->
     <path
         android:fillColor="#38BDF8"
         android:pathData="M39,65h14c0.8,0 1.5,0.7 1.5,1.5S53.8,68 53,68H39c-0.8,0 -1.5,-0.7 -1.5,-1.5S38.2,65 39,65z" />
@@ -75,7 +71,6 @@
         android:fillColor="#64748B"
         android:pathData="M56,65h7c0.8,0 1.5,0.7 1.5,1.5S63.8,68 63,68h-7c-0.8,0 -1.5,-0.7 -1.5,-1.5S55.2,65 56,65z" />
 
-    <!-- AI Neural Sparkle Node (Top Right of Card) -->
     <path
         android:fillColor="#38BDF8"
         android:pathData="M71,27c0.6,4.6 2,6 6.6,6.6c-4.6,0.6 -6,2 -6.6,6.6c-0.6,-4.6 -2,-6 -6.6,-6.6C69,33 70.4,31.6 71,27z" />

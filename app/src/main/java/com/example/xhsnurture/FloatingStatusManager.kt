@@ -12,26 +12,39 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
+import kotlin.math.abs
 
-class FloatingStatusManager(private val context: Context) {
+object FloatingStatusManager {
 
-    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private var floatView: View? = null
     private var tvStatus: TextView? = null
+    private var tvSkip: TextView? = null
     private var tvToggle: TextView? = null
+    private var tvFold: TextView? = null
     private var viewDot: View? = null
+    private var isFolded = false
+    private var lastText = "智控悬浮窗已就绪"
+
+    fun isShowing(): Boolean = floatView != null
 
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
-    fun show() {
+    fun show(context: Context) {
+        val appCtx = context.applicationContext
         mainHandler.post {
-            if (floatView != null) return@post
-            if (!Settings.canDrawOverlays(context)) return@post
+            if (floatView != null) {
+                refreshVisuals()
+                return@post
+            }
+            if (!Settings.canDrawOverlays(appCtx)) return@post
 
             try {
-                val view = LayoutInflater.from(context).inflate(R.layout.layout_floating_status, null)
+                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                val view = LayoutInflater.from(appCtx).inflate(R.layout.layout_floating_status, null)
                 tvStatus = view.findViewById(R.id.tvFloatStatus)
+                tvSkip = view.findViewById(R.id.tvFloatSkip)
                 tvToggle = view.findViewById(R.id.tvFloatToggle)
+                tvFold = view.findViewById(R.id.tvFloatFold)
                 viewDot = view.findViewById(R.id.viewDot)
 
                 val params = WindowManager.LayoutParams(
@@ -39,18 +52,20 @@ class FloatingStatusManager(private val context: Context) {
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
                     x = 24
-                    y = 135
+                    y = 140
                 }
 
                 var initialX = 0
                 var initialY = 0
                 var initialTouchX = 0f
                 var initialTouchY = 0f
+                var moved = false
 
                 view.setOnTouchListener { _, event ->
                     when (event.action) {
@@ -59,64 +74,108 @@ class FloatingStatusManager(private val context: Context) {
                             initialY = params.y
                             initialTouchX = event.rawX
                             initialTouchY = event.rawY
+                            moved = false
                             true
                         }
                         MotionEvent.ACTION_MOVE -> {
-                            params.x = initialX + (event.rawX - initialTouchX).toInt()
-                            params.y = initialY + (event.rawY - initialTouchY).toInt()
-                            windowManager.updateViewLayout(view, params)
+                            val dx = (event.rawX - initialTouchX).toInt()
+                            val dy = (event.rawY - initialTouchY).toInt()
+                            if (abs(dx) > 6 || abs(dy) > 6) moved = true
+                            params.x = initialX + dx
+                            params.y = initialY + dy
+                            try {
+                                wm.updateViewLayout(view, params)
+                            } catch (_: Exception) {
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            if (!moved && isFolded) {
+                                isFolded = false
+                                refreshVisuals()
+                            }
                             true
                         }
                         else -> false
                     }
                 }
 
+                tvSkip?.setOnClickListener {
+                    XhsNurtureService.skipCurrentRequested = true
+                    updateStatus(appCtx, "已触发跳过 → 返回发现页...")
+                }
+
                 tvToggle?.setOnClickListener {
                     XhsNurtureService.isRunning = !XhsNurtureService.isRunning
                     if (XhsNurtureService.isRunning) {
-                        XhsNurtureService.sessionStartTimeMs = System.currentTimeMillis()
-                        updateStatus("已恢复运行，扫描发现页...")
+                        if (XhsNurtureService.sessionStartTimeMs == 0L) {
+                            XhsNurtureService.sessionStartTimeMs = System.currentTimeMillis()
+                        }
+                        updateStatus(appCtx, "已恢复运行，扫描发现页...")
                     } else {
-                        updateStatus("已暂停（点击右侧继续）")
+                        updateStatus(appCtx, "已暂停（点击继续恢复）")
                     }
                 }
 
-                windowManager.addView(view, params)
+                tvFold?.setOnClickListener {
+                    isFolded = !isFolded
+                    refreshVisuals()
+                }
+
+                wm.addView(view, params)
                 floatView = view
-                refreshToggleVisual()
+                refreshVisuals()
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }
     }
 
-    fun updateStatus(text: String) {
+    fun updateStatus(context: Context, text: String) {
+        lastText = text
+        val appCtx = context.applicationContext
         mainHandler.post {
-            if (floatView == null && Settings.canDrawOverlays(context)) {
-                show()
+            if (floatView == null && Settings.canDrawOverlays(appCtx)) {
+                show(appCtx)
             }
-            tvStatus?.text = text
-            refreshToggleVisual()
+            refreshVisuals()
         }
     }
 
-    private fun refreshToggleVisual() {
+    private fun refreshVisuals() {
         val running = XhsNurtureService.isRunning
+        tvStatus?.text = lastText
         tvToggle?.text = if (running) "暂停" else "继续"
         viewDot?.backgroundTintList = android.content.res.ColorStateList.valueOf(
             if (running) 0xFF10B981.toInt() else 0xFFF59E0B.toInt()
         )
+
+        if (isFolded) {
+            tvStatus?.visibility = View.GONE
+            tvSkip?.visibility = View.GONE
+            tvToggle?.visibility = View.GONE
+            tvFold?.text = "▶"
+        } else {
+            tvStatus?.visibility = View.VISIBLE
+            tvSkip?.visibility = View.VISIBLE
+            tvToggle?.visibility = View.VISIBLE
+            tvFold?.text = "◀"
+        }
     }
 
-    fun hide() {
+    fun hide(context: Context) {
+        val appCtx = context.applicationContext
         mainHandler.post {
             try {
-                floatView?.let { windowManager.removeView(it) }
+                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                floatView?.let { wm.removeView(it) }
             } catch (_: Exception) {
             } finally {
                 floatView = null
                 tvStatus = null
+                tvSkip = null
                 tvToggle = null
+                tvFold = null
                 viewDot = null
             }
         }

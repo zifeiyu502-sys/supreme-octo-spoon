@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import android.widget.TextView
 import android.widget.Toast
@@ -13,6 +14,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import com.google.android.material.textfield.TextInputEditText
 import kotlinx.coroutines.launch
@@ -22,6 +24,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvServiceBadge: TextView
     private lateinit var tvPermDesc: TextView
     private lateinit var tvFloatPermDesc: TextView
+    private lateinit var btnOpenOverlay: MaterialButton
+    private lateinit var tvLiveLog: TextView
+
     private lateinit var tvStatBrowse: TextView
     private lateinit var tvStatLike: TextView
     private lateinit var tvStatFav: TextView
@@ -42,8 +47,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvDwellValue: TextView
     private lateinit var tvTimerValue: TextView
 
+    private lateinit var switchSkipVideo: MaterialSwitch
+    private lateinit var switchKeepAwake: MaterialSwitch
+
     private lateinit var etApiKey: TextInputEditText
     private lateinit var etKeywords: TextInputEditText
+    private lateinit var etBlacklist: TextInputEditText
     private lateinit var etPersona: TextInputEditText
     private lateinit var etBaseUrl: TextInputEditText
     private lateinit var etModelName: TextInputEditText
@@ -61,12 +70,18 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshStatusAndStats()
+        if (Settings.canDrawOverlays(this) && XhsNurtureService.isRunning) {
+            FloatingStatusManager.show(this)
+        }
     }
 
     private fun bindViews() {
         tvServiceBadge = findViewById(R.id.tvServiceBadge)
         tvPermDesc = findViewById(R.id.tvPermDesc)
         tvFloatPermDesc = findViewById(R.id.tvFloatPermDesc)
+        btnOpenOverlay = findViewById(R.id.btnOpenOverlay)
+        tvLiveLog = findViewById(R.id.tvLiveLog)
+
         tvStatBrowse = findViewById(R.id.tvStatBrowse)
         tvStatLike = findViewById(R.id.tvStatLike)
         tvStatFav = findViewById(R.id.tvStatFav)
@@ -87,8 +102,12 @@ class MainActivity : AppCompatActivity() {
         tvDwellValue = findViewById(R.id.tvDwellValue)
         tvTimerValue = findViewById(R.id.tvTimerValue)
 
+        switchSkipVideo = findViewById(R.id.switchSkipVideo)
+        switchKeepAwake = findViewById(R.id.switchKeepAwake)
+
         etApiKey = findViewById(R.id.etApiKey)
         etKeywords = findViewById(R.id.etKeywords)
+        etBlacklist = findViewById(R.id.etBlacklist)
         etPersona = findViewById(R.id.etPersona)
         etBaseUrl = findViewById(R.id.etBaseUrl)
         etModelName = findViewById(R.id.etModelName)
@@ -119,8 +138,14 @@ class MainActivity : AppCompatActivity() {
         tvDwellValue.text = "${dwell} 秒"
         tvTimerValue.text = "${timer} 分钟"
 
+        switchSkipVideo.isChecked = prefs.getBoolean("skip_video", false)
+        val keepAwake = prefs.getBoolean("keep_awake", true)
+        switchKeepAwake.isChecked = keepAwake
+        applyKeepAwakeFlag(keepAwake)
+
         etApiKey.setText(prefs.getString("api_key", ""))
         etKeywords.setText(prefs.getString("keywords", ""))
+        etBlacklist.setText(prefs.getString("blacklist", ""))
         etPersona.setText(
             prefs.getString("persona", "你是一个热爱分享日常的普通小红书用户，说话真诚自然、有共鸣感。")
         )
@@ -132,23 +157,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
-        sliderLike.addOnChangeListener { _, value, _ ->
-            tvLikeValue.text = "${value.toInt()}%"
+        sliderLike.addOnChangeListener { _, value, _ -> tvLikeValue.text = "${value.toInt()}%" }
+        sliderFav.addOnChangeListener { _, value, _ -> tvFavValue.text = "${value.toInt()}%" }
+        sliderFollow.addOnChangeListener { _, value, _ -> tvFollowValue.text = "${value.toInt()}%" }
+        sliderComment.addOnChangeListener { _, value, _ -> tvCommentValue.text = "${value.toInt()}%" }
+        sliderDwell.addOnChangeListener { _, value, _ -> tvDwellValue.text = "${value.toInt()} 秒" }
+        sliderTimer.addOnChangeListener { _, value, _ -> tvTimerValue.text = "${value.toInt()} 分钟" }
+
+        switchSkipVideo.setOnCheckedChangeListener { _, _ -> saveSettings() }
+        switchKeepAwake.setOnCheckedChangeListener { _, isChecked ->
+            applyKeepAwakeFlag(isChecked)
+            saveSettings()
         }
-        sliderFav.addOnChangeListener { _, value, _ ->
-            tvFavValue.text = "${value.toInt()}%"
+
+        findViewById<TextView>(R.id.tvPresetSafe).setOnClickListener {
+            applyPreset(like = 30f, fav = 15f, follow = 5f, comment = 10f, dwell = 12f, timer = 30f, label = "新号稳健模式")
         }
-        sliderFollow.addOnChangeListener { _, value, _ ->
-            tvFollowValue.text = "${value.toInt()}%"
+        findViewById<TextView>(R.id.tvPresetActive).setOnClickListener {
+            applyPreset(like = 55f, fav = 30f, follow = 15f, comment = 25f, dwell = 10f, timer = 45f, label = "强标签活跃模式")
         }
-        sliderComment.addOnChangeListener { _, value, _ ->
-            tvCommentValue.text = "${value.toInt()}%"
-        }
-        sliderDwell.addOnChangeListener { _, value, _ ->
-            tvDwellValue.text = "${value.toInt()} 秒"
-        }
-        sliderTimer.addOnChangeListener { _, value, _ ->
-            tvTimerValue.text = "${value.toInt()} 分钟"
+        findViewById<TextView>(R.id.tvPresetBrowse).setOnClickListener {
+            applyPreset(like = 20f, fav = 10f, follow = 0f, comment = 0f, dwell = 8f, timer = 30f, label = "纯浏览轻互动模式")
         }
 
         findViewById<TextView>(R.id.tvResetStats).setOnClickListener {
@@ -164,15 +193,13 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "实时统计已清零", Toast.LENGTH_SHORT).show()
         }
 
+        findViewById<TextView>(R.id.tvClearLogs).setOnClickListener {
+            XhsNurtureService.clearLogs()
+            tvLiveLog.text = XhsNurtureService.getLogsText()
+        }
+
         findViewById<TextView>(R.id.tvResetDefaults).setOnClickListener {
-            sliderLike.value = 40f
-            sliderFav.value = 20f
-            sliderFollow.value = 10f
-            sliderComment.value = 20f
-            sliderDwell.value = 10f
-            sliderTimer.value = 45f
-            saveSettings()
-            Toast.makeText(this, "已恢复推荐互动参数", Toast.LENGTH_SHORT).show()
+            applyPreset(like = 40f, fav = 20f, follow = 10f, comment = 20f, dwell = 10f, timer = 45f, label = "默认推荐参数")
         }
 
         findViewById<TextView>(R.id.tvTestAi).setOnClickListener {
@@ -218,22 +245,33 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
-        findViewById<MaterialButton>(R.id.btnOpenOverlay).setOnClickListener {
+        btnOpenOverlay.setOnClickListener {
             saveSettings()
             if (!Settings.canDrawOverlays(this)) {
+                Toast.makeText(this, "请在权限列表中允许「显示在其他应用上层」", Toast.LENGTH_LONG).show()
                 val intent = Intent(
                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                     Uri.parse("package:$packageName")
                 )
                 startActivity(intent)
             } else {
-                Toast.makeText(this, "悬浮状态监控胶囊权限已开启", Toast.LENGTH_SHORT).show()
+                if (FloatingStatusManager.isShowing()) {
+                    FloatingStatusManager.hide(this)
+                    btnOpenOverlay.text = "显示悬浮窗"
+                    Toast.makeText(this, "悬浮窗已隐藏", Toast.LENGTH_SHORT).show()
+                } else {
+                    FloatingStatusManager.show(this)
+                    btnOpenOverlay.text = "隐藏悬浮窗"
+                    Toast.makeText(this, "悬浮智控胶囊已弹出（可自由拖动）", Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
         findViewById<MaterialButton>(R.id.btnStopService).setOnClickListener {
             XhsNurtureService.isRunning = false
             XhsNurtureService.sessionStartTimeMs = 0L
+            XhsNurtureService.appendLog("用户手动停止养号引擎")
+            FloatingStatusManager.updateStatus(this, "已停止运行")
             refreshStatusAndStats()
             Toast.makeText(this, "已停止自动养号", Toast.LENGTH_SHORT).show()
         }
@@ -246,18 +284,52 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
+            if (Settings.canDrawOverlays(this)) {
+                FloatingStatusManager.show(this)
+                FloatingStatusManager.updateStatus(this, "正在启动并跳转小红书...")
+            } else {
+                Toast.makeText(this, "提示：未授予定位/悬浮窗权限，建议先点「显示悬浮窗」开启", Toast.LENGTH_LONG).show()
+            }
+
             XhsNurtureService.sessionStartTimeMs = System.currentTimeMillis()
             XhsNurtureService.isRunning = true
+            XhsNurtureService.appendLog("启动养号引擎 → 跳转小红书")
             refreshStatusAndStats()
 
             val launchIntent = packageManager.getLaunchIntentForPackage("com.xingin.xhs")
             if (launchIntent != null) {
                 launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                Toast.makeText(this, "引擎已启动，正在自动跳转小红书...", Toast.LENGTH_SHORT).show()
                 startActivity(launchIntent)
             } else {
                 Toast.makeText(this, "未检测到小红书 App，请手动打开小红书", Toast.LENGTH_LONG).show()
             }
+        }
+    }
+
+    private fun applyPreset(
+        like: Float,
+        fav: Float,
+        follow: Float,
+        comment: Float,
+        dwell: Float,
+        timer: Float,
+        label: String
+    ) {
+        sliderLike.value = like
+        sliderFav.value = fav
+        sliderFollow.value = follow
+        sliderComment.value = comment
+        sliderDwell.value = dwell
+        sliderTimer.value = timer
+        saveSettings()
+        Toast.makeText(this, "已切换为「$label」", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun applyKeepAwakeFlag(keepAwake: Boolean) {
+        if (keepAwake) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -270,8 +342,11 @@ class MainActivity : AppCompatActivity() {
             .putInt("comment_prob", sliderComment.value.toInt())
             .putInt("dwell_sec", sliderDwell.value.toInt())
             .putInt("timer_min", sliderTimer.value.toInt())
+            .putBoolean("skip_video", switchSkipVideo.isChecked)
+            .putBoolean("keep_awake", switchKeepAwake.isChecked)
             .putString("api_key", etApiKey.text?.toString()?.trim() ?: "")
             .putString("keywords", etKeywords.text?.toString()?.trim() ?: "")
+            .putString("blacklist", etBlacklist.text?.toString()?.trim() ?: "")
             .putString(
                 "persona",
                 etPersona.text?.toString()?.trim()?.ifEmpty {
@@ -306,10 +381,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val overlayEnabled = Settings.canDrawOverlays(this)
-        tvFloatPermDesc.text = if (overlayEnabled) {
-            "悬浮胶囊已激活，切入小红书后将实时播报动作"
+        if (overlayEnabled) {
+            btnOpenOverlay.text = if (FloatingStatusManager.isShowing()) "隐藏悬浮窗" else "显示悬浮窗"
+            tvFloatPermDesc.text = "悬浮权限已就绪，点击右侧按钮可随时预览/切换悬浮窗"
         } else {
-            "建议开启：在小红书界面实时播报动作与一键暂停"
+            btnOpenOverlay.text = "开启悬浮窗"
+            tvFloatPermDesc.text = "未开启悬浮权限：点击右侧去系统设置开启「显示在其他应用上层」"
         }
 
         val prefs = getSharedPreferences("nurture_cfg", MODE_PRIVATE)
@@ -318,6 +395,8 @@ class MainActivity : AppCompatActivity() {
         tvStatFav.text = prefs.getInt("stat_fav", 0).toString()
         tvStatFollow.text = prefs.getInt("stat_follow", 0).toString()
         tvStatComment.text = prefs.getInt("stat_comment", 0).toString()
+
+        tvLiveLog.text = XhsNurtureService.getLogsText()
     }
 
     private fun isAccessibilityEnabled(): Boolean {
