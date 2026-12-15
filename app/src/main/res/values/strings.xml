@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">XHS智能养号 Pro</string>
-    <string name="accessibility_desc">识别小红书发现页，精准点击封面进入笔记，自动隔离视频与个人主页防循环，按精确配额概率执行点赞收藏关注及 AI 评论。</string>
+    <string name="app_name">XHS智能养号</string>
+    <string name="accessibility_service_label">XHS智能养号无障碍助手</string>
+    <string name="accessibility_service_description">用于自动识别小红书页面状态、模拟自然浏览手势及执行低频智能互动。</string>
 </resources>

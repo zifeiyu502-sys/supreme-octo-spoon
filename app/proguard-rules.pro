@@ -1,1 +1,1 @@
-# ProGuard rules
+-keep class com.example.xhsnurture.** { *; }

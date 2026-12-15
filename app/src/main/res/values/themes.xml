@@ -1,14 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.XhsNurture" parent="Theme.Material3.Dark.NoActionBar">
+    <style name="Theme.XhsNurtureApp" parent="Theme.Material3.Light.NoActionBar">
         <item name="colorPrimary">@color/xhs_red</item>
         <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorSecondary">@color/cyber_cyan</item>
-        <item name="colorSurface">@color/card_surface</item>
-        <item name="colorOnSurface">@color/text_primary</item>
-        <item name="android:windowBackground">@color/bg_obsidian</item>
-        <item name="android:statusBarColor">@color/bg_obsidian</item>
-        <item name="android:navigationBarColor">@color/bg_obsidian</item>
-        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">@color/bg_page</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>
