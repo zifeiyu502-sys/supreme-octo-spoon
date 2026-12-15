@@ -747,7 +747,7 @@ class XhsNurtureService : AccessibilityService() {
         val dm = resources.displayMetrics
         val screenW = dm.widthPixels
         val screenH = dm.heightPixels
-        val timeRegex = Regex("^\d{1,2}:\d{2}$")
+        val timeRegex = Regex("""^\d{1,2}:\d{2}$""")
 
         return findNodeRecursive(root) { node ->
             val cls = node.className?.toString() ?: ""
@@ -780,7 +780,7 @@ class XhsNurtureService : AccessibilityService() {
      */
     private fun detectImageCarouselCount(root: AccessibilityNodeInfo): Int {
         val screenH = resources.displayMetrics.heightPixels
-        val indicatorRegex = Regex("^1/(\d{1,2})$")
+        val indicatorRegex = Regex("""^1/(\d{1,2})$""")
         var count = 1
         findNodeRecursive(root) { node ->
             val rect = Rect()
